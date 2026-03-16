@@ -10,6 +10,13 @@ from pathlib import Path
 from dotenv import load_dotenv
 load_dotenv(Path(__file__).parent / ".env")
 
+from firebase_admin import auth, initialize_app
+
+# Initialize Firebase Admin (ADC on Cloud Run service account or local GOOGLE_APPLICATION_CREDENTIALS)
+try:
+    initialize_app()
+except Exception as _init_err:
+    logging.getLogger(__name__).warning(f'Firebase Admin init issue: {_init_err}')
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from google.adk.agents import Agent
 from google.adk.agents.live_request_queue import LiveRequestQueue
@@ -115,6 +122,19 @@ async def websocket_endpoint(
 ) -> None:
     """Bidirectional streaming WebSocket between Flutter app and Gemini."""
 
+        # Auth: Verify Firebase ID token
+    token = websocket.query_params.get("token") if hasattr(websocket, "query_params") else None
+    try:
+        decoded = auth.verify_id_token(token) if token else None
+        uid = decoded.get("uid") if decoded else None
+        if not uid:
+            await websocket.close(code=4401)
+            return
+        user_id = uid
+    except Exception as e:
+        logger.warning(f"Auth failed: {e}")
+        await websocket.close(code=4401)
+        return
     await websocket.accept()
     logger.debug(f"WS accepted: user={user_id} session={session_id}")
 
