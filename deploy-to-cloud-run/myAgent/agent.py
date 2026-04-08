@@ -1,30 +1,14 @@
-import os
+from google.adk.agents.llm_agent import Agent
+from google.adk.tools import google_search
 
-from dotenv import load_dotenv
-from google.adk.agents import LlmAgent
-from google.adk.tools.mcp_tool import MCPToolset, StreamableHTTPConnectionParams
-
-load_dotenv()
-
-MCP_FALLBACK_URL = "https://careconnect-mcp-server-1023139347696.us-central1.run.app/mcp"
-MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", MCP_FALLBACK_URL)
-
-SYSTEM_INSTRUCTION = (
-    "You are CareConnect AI, a helpful and concise medical assistant. "
-    "Use CareConnect MCP tools when needed to analyze prescriptions, summarize reports, check medicine cautions, and prepare reminders. "
-    "Do not provide definitive diagnoses. Encourage clinician confirmation for any treatment decision."
-)
-
-root_agent = LlmAgent(
+root_agent = Agent(
     model="gemini-2.5-flash",
-    name="careconnect_agent",
-    description="A CareConnect medical support agent using MCP tools.",
-    instruction=SYSTEM_INSTRUCTION,
-    tools=[
-        MCPToolset(
-            connection_params=StreamableHTTPConnectionParams(
-                url=MCP_SERVER_URL
-            )
-        )
-    ],
+    name="careconnect_root_agent",
+    description="CareConnect AI medical assistant.",
+    instruction=(
+        "You are CareConnect AI, a helpful and concise medical assistant. "
+        "Answer with empathy, keep responses clear and short, and avoid definitive diagnoses. "
+        "If medical history is missing, ask for prior reports/prescriptions before concluding."
+    ),
+    tools=[google_search],
 )

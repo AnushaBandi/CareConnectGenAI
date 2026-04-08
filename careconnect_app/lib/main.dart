@@ -2,12 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'firebase_options.dart';
 import 'auth/auth_gate.dart';
 import 'screens/ai_chat_screen.dart';
 import 'screens/prescription_scanner_screen.dart';
 import 'screens/health_trends_screen.dart';
+import 'services/api_service.dart';
 
 // ============================================================================
 // THEME & COLORS
@@ -837,24 +837,35 @@ class MedicinesScreen extends StatefulWidget {
 }
 
 class _MedicinesScreenState extends State<MedicinesScreen> {
-  Future<void> _removeMedicine(String uid, String medicineId) async {
-    try {
-      await FirebaseFirestore.instance
-          .collection('users')
-          .doc(uid)
-          .collection('medicines')
-          .doc(medicineId)
-          .delete();
+  List<Map<String, dynamic>> _medicines = [];
+  bool _loading = true;
 
+  @override
+  void initState() {
+    super.initState();
+    _loadMedicines();
+  }
+
+  Future<void> _loadMedicines() async {
+    try {
+      final meds = await ApiService.getMedicines();
+      if (mounted) setState(() { _medicines = meds; _loading = false; });
+    } catch (_) {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _removeMedicine(String id) async {
+    try {
+      await ApiService.deleteMedicine(id);
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Medicine removed.')));
+      setState(() => _medicines.removeWhere((m) => m['id'] == id));
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Medicine removed.')));
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Could not remove medicine: $e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not remove medicine: $e')));
     }
   }
 
@@ -863,179 +874,84 @@ class _MedicinesScreenState extends State<MedicinesScreen> {
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
-        title: const Text(
-          'My Medicines',
-          style: TextStyle(
-            fontSize: 16,
-            fontWeight: FontWeight.w600,
-            color: AppColors.textPrimary,
-          ),
-        ),
+        title: const Text('My Medicines',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: AppColors.textPrimary)),
         backgroundColor: Colors.white,
         elevation: 1,
         actions: [
           IconButton(
-            icon: const Icon(Icons.add_circle, color: AppColors.primary),
-            onPressed: () {},
+            icon: const Icon(Icons.refresh, color: AppColors.primary),
+            onPressed: () { setState(() => _loading = true); _loadMedicines(); },
           ),
         ],
       ),
-      body: StreamBuilder<User?>(
-        stream: FirebaseAuth.instance.authStateChanges(),
-        builder: (context, authSnapshot) {
-          final user = authSnapshot.data;
-
-          return ListView(
-            padding: const EdgeInsets.all(16),
-            children: [
-              if (user == null) ...[
-                Text(
-                  'My Medicines',
-                  style: Theme.of(context).textTheme.headlineSmall,
-                ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                Text('Active Medicines (${_medicines.length})',
+                    style: Theme.of(context).textTheme.headlineSmall),
                 const SizedBox(height: 12),
-                const Text(
-                  'Please sign in to see medicines linked to your account.',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: AppColors.textSecondary,
-                  ),
-                ),
-              ] else
-                StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-                  stream:
-                      FirebaseFirestore.instance
-                          .collection('users')
-                          .doc(user.uid)
-                          .collection('medicines')
-                          .orderBy('addedAt', descending: true)
-                          .snapshots(),
-                  builder: (context, snapshot) {
-                    if (snapshot.hasError) {
-                      return const Text(
-                        'Could not load medicines right now.',
-                        style: TextStyle(fontSize: 13, color: AppColors.error),
-                      );
-                    }
-                    if (snapshot.connectionState == ConnectionState.waiting) {
-                      return const Center(
-                        child: Padding(
-                          padding: EdgeInsets.symmetric(vertical: 24),
-                          child: CircularProgressIndicator(),
-                        ),
-                      );
-                    }
-
-                    final docs = snapshot.data?.docs ?? [];
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                if (_medicines.isEmpty)
+                  const Text(
+                    'No medicines yet. Use Scan Prescription to add medicines.',
+                    style: TextStyle(fontSize: 12, color: AppColors.textSecondary))
+                else
+                  ..._medicines.map((data) => _medCard(
+                        (data['name'] ?? 'Unknown').toString(),
+                        (data['dosage'] ?? 'Unknown').toString(),
+                        (data['frequency'] ?? 'Unknown').toString(),
+                        (data['duration'] ?? 'Unknown').toString(),
+                        data['interactionWarning']?.toString(),
+                        brandName: (data['brandName'] ?? '').toString(),
+                        genericName: (data['genericName'] ?? '').toString(),
+                        confidence: (data['confidence'] is num)
+                            ? (data['confidence'] as num).toDouble()
+                            : null,
+                        onRemove: () => _removeMedicine(data['id'] as String),
+                      )),
+                const SizedBox(height: 20),
+                GestureDetector(
+                  onTap: () => Navigator.push(context,
+                      MaterialPageRoute(builder: (_) => const PrescriptionScannerScreen()))
+                      .then((_) => _loadMedicines()),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    decoration: BoxDecoration(
+                        color: AppColors.primary, borderRadius: BorderRadius.circular(12)),
+                    child: const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Text(
-                          'Active Medicines (${docs.length})',
-                          style: Theme.of(context).textTheme.headlineSmall,
-                        ),
-                        const SizedBox(height: 12),
-                        if (docs.isEmpty)
-                          const Text(
-                            'No medicines yet. Use Scan Prescription to add medicines with dosage, frequency and duration.',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: AppColors.textSecondary,
-                            ),
-                          )
-                        else
-                          ...docs.map((doc) {
-                            final data = doc.data();
-                            return _medCard(
-                              (data['name'] ?? 'Unknown').toString(),
-                              (data['dosage'] ?? 'Unknown').toString(),
-                              (data['frequency'] ?? 'Unknown').toString(),
-                              (data['duration'] ?? 'Unknown').toString(),
-                              data['interactionWarning']?.toString(),
-                              brandName: (data['brandName'] ?? '').toString(),
-                              genericName:
-                                  (data['genericName'] ?? '').toString(),
-                              confidence:
-                                  (data['confidence'] is num)
-                                      ? (data['confidence'] as num).toDouble()
-                                      : null,
-                              onRemove: () => _removeMedicine(user.uid, doc.id),
-                            );
-                          }),
+                        Icon(Icons.camera_alt_outlined, color: Colors.white, size: 18),
+                        SizedBox(width: 8),
+                        Text('Scan Prescription',
+                            style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
                       ],
-                    );
-                  },
-                ),
-              const SizedBox(height: 20),
-              // Scan button
-              GestureDetector(
-                onTap:
-                    () => Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => const PrescriptionScannerScreen(),
-                      ),
                     ),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                  decoration: BoxDecoration(
-                    color: AppColors.primary,
-                    borderRadius: BorderRadius.circular(12),
                   ),
+                ),
+                const SizedBox(height: 16),
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                      color: AppColors.success.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(12)),
                   child: const Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      Icon(
-                        Icons.camera_alt_outlined,
-                        color: Colors.white,
-                        size: 18,
-                      ),
-                      SizedBox(width: 8),
-                      Text(
-                        'Scan Prescription',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
+                      Icon(Icons.trending_up, color: AppColors.success, size: 20),
+                      SizedBox(width: 10),
+                      Text('Medicine Adherence: 92%',
+                          style: TextStyle(
+                              fontSize: 14, fontWeight: FontWeight.w600, color: AppColors.success)),
+                      Spacer(),
+                      Text('23/25 doses',
+                          style: TextStyle(fontSize: 12, color: AppColors.textSecondary)),
                     ],
                   ),
                 ),
-              ),
-              const SizedBox(height: 16),
-              Container(
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: AppColors.success.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: const Row(
-                  children: [
-                    Icon(Icons.trending_up, color: AppColors.success, size: 20),
-                    SizedBox(width: 10),
-                    Text(
-                      'Medicine Adherence: 92%',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.success,
-                      ),
-                    ),
-                    Spacer(),
-                    Text(
-                      '23/25 doses',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: AppColors.textSecondary,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          );
-        },
-      ),
+              ],
+            ),
     );
   }
 
@@ -1206,14 +1122,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) return;
     try {
-      final doc =
-          await FirebaseFirestore.instance
-              .collection('users')
-              .doc(user.uid)
-              .get();
+      final data = await ApiService.getProfile();
       if (mounted) {
         setState(() {
-          _userData = doc.data();
+          _userData = data;
           _loading = false;
         });
       }

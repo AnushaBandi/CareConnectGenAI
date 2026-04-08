@@ -1,8 +1,8 @@
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:flutter/material.dart';
 import '../main.dart' show AppColors;
+import '../services/api_service.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -19,17 +19,22 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _busy = false;
   String? _error;
 
-  // ── Firestore: create user doc on first login ─────────────────────────────
-  Future<void> _saveUserToFirestore(User user, {String? name}) async {
-    final docRef = FirebaseFirestore.instance.collection('users').doc(user.uid);
-    final existing = await docRef.get();
-    if (!existing.exists) {
-      await docRef.set({
-        'name': name ?? user.displayName ?? user.email!.split('@').first,
-        'email': user.email,
-        'createdAt': FieldValue.serverTimestamp(),
+  // ── AlloyDB: upsert user profile on login ────────────────────────────────
+  Future<void> _saveUserProfile(User user, {String? name}) async {
+    final emailPrefix = user.email?.split('@').first ?? 'User';
+    final resolvedName =
+        (name != null && name.trim().isNotEmpty)
+            ? name.trim()
+            : ((user.displayName ?? '').trim().isNotEmpty
+                ? user.displayName!.trim()
+                : emailPrefix);
+    try {
+      await ApiService.upsertProfile({
+        'name': resolvedName,
+        'email': user.email ?? '',
+        'allergies': [],
       });
-    }
+    } catch (_) {}
   }
 
   // ── Email / Password Sign In ──────────────────────────────────────────────
@@ -44,7 +49,7 @@ class _LoginScreenState extends State<LoginScreen> {
         password: _passwordController.text,
       );
       if (cred.user != null) {
-        await _saveUserToFirestore(cred.user!);
+        await _saveUserProfile(cred.user!);
       }
     } on FirebaseAuthException catch (e) {
       setState(() {
@@ -78,8 +83,7 @@ class _LoginScreenState extends State<LoginScreen> {
       );
       // Store real name in Firebase Auth profile
       await cred.user?.updateDisplayName(name);
-      // Store in Firestore for rich queries
-      await _saveUserToFirestore(cred.user!, name: name);
+      await _saveUserProfile(cred.user!, name: name);
     } on FirebaseAuthException catch (e) {
       setState(() {
         _error = e.message;
@@ -119,7 +123,7 @@ class _LoginScreenState extends State<LoginScreen> {
         final fallback = cred.user?.email?.split('@').first ?? 'User';
         await cred.user?.updateDisplayName(fallback);
       }
-      await _saveUserToFirestore(cred.user!);
+      await _saveUserProfile(cred.user!);
     } on FirebaseAuthException catch (e) {
       setState(() {
         _error = e.message;

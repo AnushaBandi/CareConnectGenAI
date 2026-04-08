@@ -1,588 +1,201 @@
-# CareConnect Deployment Runbook
+# CareConnect (New Folder) — Fresh-Machine Deploy Guide
 
-This README documents **only the current working CareConnect setup** and gives you the exact commands you can run from:
+This README is the **single onboarding guide** for running the deployment from `New/deploy-to-cloud-run` on a new device.
 
-- **Local Windows PowerShell**
-- **Google Cloud Shell / Google Cloud Console terminal**
+It deploys:
 
-It also lists the **required APIs, IAM access, runtime access, and direct console links**.
-
----
-
-## Current live services
-
-### 1. MCP server
-
-- Service: `careconnect-mcp-server`
-- Base URL: `https://careconnect-mcp-server-1023139347696.us-central1.run.app`
-- MCP endpoint: `https://careconnect-mcp-server-1023139347696.us-central1.run.app/mcp`
-- Source: `mcp-server/server.py`
-- Deploy method: Docker image via Cloud Build + Cloud Run
-
-Current MCP tools:
-
-- `analyze_prescription`
-- `summarize_medical_report`
-- `check_medicine_interactions`
-- `set_medicine_reminder`
-
-### 2. ADK Web UI
-
-- Service: `careconnect-adk-ui`
-- URL: `https://careconnect-adk-ui-1023139347696.us-central1.run.app`
-- Source: `myAgent/agent.py`
-- Deploy method: `adk deploy cloud_run --with_ui`
-
-Current behavior:
-
-- uses `LlmAgent`
-- connects to MCP using `MCPToolset`
-- reads `MCP_SERVER_URL`
-- reads `GOOGLE_API_KEY` from Secret Manager
-
-### 3. A2A service
-
-- Service: `careconnect-a2a`
-- URL: `https://careconnect-a2a-1023139347696.us-central1.run.app`
-- Agent card: `https://careconnect-a2a-1023139347696.us-central1.run.app/.well-known/agent.json`
-- Agent source: `myAgent/agent.py`
-- A2A wrapper: `myAgent/a2a_main.py`
-- Deploy method: Docker image via Cloud Build + Cloud Run
-
-Current behavior:
-
-- exposes the same ADK agent over A2A
-- connects to the same MCP server
+1. `careconnect-main-backend` (FastAPI + ADK runner)
+2. `careconnect-mcp-server` (MCP tool server)
+3. `careconnect-adk-ui` (ADK web UI)
 
 ---
 
-## Current repository layout
+## 0) Quick start (if infra already exists)
 
-- `mcp-server/`
-  - `server.py`
-  - `Dockerfile`
-  - `.gcloudignore`
+If your GCP project, AlloyDB, VPC connector, and secrets are already ready:
 
-- `myAgent/`
-  - `agent.py`
-  - `a2a_main.py`
-  - `__init__.py`
-  - `Dockerfile`
-  - `.gcloudignore`
+1. Open PowerShell in this folder: `New/deploy-to-cloud-run`
+2. Run:
 
-- `.env`
-  - local placeholder values for local runs
-
----
-
-## Current architecture
-
-### MCP server responsibilities
-
-The MCP server is the **tool layer**.
-
-It is responsible for:
-
-- prescription analysis support
-- medical report summarization support
-- medicine caution checks
-- reminder preparation
-
-### ADK agent responsibilities
-
-The ADK agent is the **reasoning and orchestration layer**.
-
-It is responsible for:
-
-- talking to the user
-- choosing when to call MCP tools
-- combining tool output into user-facing responses
-
-### A2A responsibilities
-
-The A2A service exposes the same agent to other systems using the A2A protocol.
+```powershell
+./deploy_new.ps1 `
+   -ProjectId "<YOUR_PROJECT_ID>" `
+   -Region "<YOUR_REGION>" `
+   -AlloydbInstanceUri "projects/<YOUR_PROJECT_ID>/locations/<YOUR_REGION>/clusters/<YOUR_CLUSTER>/instances/<YOUR_INSTANCE>" `
+   -AlloydbDbName "<YOUR_DB_NAME>" `
+  -AlloydbDbUser "postgres" `
+  -AlloydbDbPassword "<YOUR_DB_PASSWORD>"
+```
 
 ---
 
-## Project values used now
+## 1) Prerequisites on a new machine
 
-- Project ID: `agent-490407`
-- Region: `us-central1`
-- Runtime service account: `1023139347696-compute@developer.gserviceaccount.com`
-- Secret name: `GOOGLE_API_KEY`
-- MCP URL: `https://careconnect-mcp-server-1023139347696.us-central1.run.app/mcp`
-- ADK UI URL: `https://careconnect-adk-ui-1023139347696.us-central1.run.app`
-- A2A URL: `https://careconnect-a2a-1023139347696.us-central1.run.app`
+Install and verify:
 
-Runtime environment values:
-
-- `GOOGLE_API_KEY`
-- `GOOGLE_GENAI_USE_VERTEXAI=false`
-- `MCP_SERVER_URL=https://careconnect-mcp-server-1023139347696.us-central1.run.app/mcp`
-- `GOOGLE_CLOUD_PROJECT=agent-490407`
-- `GOOGLE_CLOUD_LOCATION=us-central1`
-
----
-
-## Required access
-
-### Access needed for the person running deploy commands
-
-The user or admin account running these commands should have these practical roles on project `agent-490407`:
-
-- `roles/run.admin`
-- `roles/cloudbuild.builds.editor`
-- `roles/iam.serviceAccountUser`
-- `roles/secretmanager.admin`
-- `roles/serviceusage.serviceUsageAdmin`
-
-Notes:
-
-- `roles/run.admin` is needed to create and update Cloud Run services.
-- `roles/cloudbuild.builds.editor` is needed to submit builds.
-- `roles/iam.serviceAccountUser` is needed when deploying services that run as the runtime service account.
-- `roles/secretmanager.admin` is the simplest role for creating the secret and adding new secret versions.
-- `roles/serviceusage.serviceUsageAdmin` is needed if you want to enable APIs yourself.
-
-If your organization uses stricter IAM, an admin may also need to grant additional permissions for the Cloud Build staging bucket or Artifact Registry access.
-
-### Access needed for the runtime service account
-
-The Cloud Run runtime service account must have:
-
-- `roles/secretmanager.secretAccessor`
-
-This is required so the ADK UI service and A2A service can read `GOOGLE_API_KEY` from Secret Manager at runtime.
-
-### Access needed for Cloud Build
-
-Cloud Build usually works with the default project configuration once APIs are enabled.
-
-If builds fail due to organization restrictions, check:
-
-- Cloud Build service account permissions
-- Artifact Registry / Container Registry access
-- project storage bucket access for build source upload
-
----
-
-## APIs that must be enabled
-
-Enable these APIs in project `agent-490407`:
-
-- `run.googleapis.com`
-- `cloudbuild.googleapis.com`
-- `secretmanager.googleapis.com`
-- `artifactregistry.googleapis.com`
-
-Recommended additional API for general project management and IAM workflows:
-
-- `iam.googleapis.com`
-
----
-
-## Direct console links
-
-### Google Cloud Console links
-
-- Project dashboard: `https://console.cloud.google.com/home/dashboard?project=agent-490407`
-- Cloud Run services: `https://console.cloud.google.com/run?project=agent-490407`
-- Cloud Build history: `https://console.cloud.google.com/cloud-build/builds?project=agent-490407`
-- Secret Manager: `https://console.cloud.google.com/security/secret-manager?project=agent-490407`
-- IAM page: `https://console.cloud.google.com/iam-admin/iam?project=agent-490407`
-- Service Accounts: `https://console.cloud.google.com/iam-admin/serviceaccounts?project=agent-490407`
-- APIs library: `https://console.cloud.google.com/apis/library?project=agent-490407`
-- Enabled APIs: `https://console.cloud.google.com/apis/dashboard?project=agent-490407`
-- Logs Explorer: `https://console.cloud.google.com/logs/query?project=agent-490407`
-
-### Current app links
-
-- MCP endpoint: `https://careconnect-mcp-server-1023139347696.us-central1.run.app/mcp`
-- ADK UI: `https://careconnect-adk-ui-1023139347696.us-central1.run.app`
-- A2A service: `https://careconnect-a2a-1023139347696.us-central1.run.app`
-- A2A agent card: `https://careconnect-a2a-1023139347696.us-central1.run.app/.well-known/agent.json`
-
----
-
-## Local Windows PowerShell commands
-
-Use this section when you are running commands from your own Windows machine.
-
-### Local prerequisites
-
-Make sure these are installed locally:
-
+- Git
 - Python 3.11+
 - Google Cloud SDK (`gcloud`)
-- an authenticated Google account with the required IAM access
 
-Optional but recommended:
-
-- a local virtual environment `.venv` for the ADK CLI flow
-
-### 1. Set variables
+Then run:
 
 ```powershell
-$GCLOUD = 'C:\Program Files (x86)\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd'
-$PROJECT_ID = 'agent-490407'
-$REGION = 'us-central1'
-$RUNTIME_SA = '1023139347696-compute@developer.gserviceaccount.com'
-$MCP_SERVICE = 'careconnect-mcp-server'
-$UI_SERVICE = 'careconnect-adk-ui'
-$A2A_SERVICE = 'careconnect-a2a'
-$MCP_URL = 'https://careconnect-mcp-server-1023139347696.us-central1.run.app/mcp'
+python --version
+gcloud --version
+gcloud auth login
+gcloud auth application-default login
 ```
 
-### 2. Authenticate and select project
+Install ADK CLI (required for `adk deploy` in `deploy_new.ps1`):
 
 ```powershell
-& $GCLOUD auth login
-& $GCLOUD config set project $PROJECT_ID
-& $GCLOUD auth list
-& $GCLOUD config list
-```
-
-### 3. Enable required APIs
-
-```powershell
-& $GCLOUD services enable run.googleapis.com cloudbuild.googleapis.com secretmanager.googleapis.com artifactregistry.googleapis.com iam.googleapis.com --project=$PROJECT_ID
-```
-
-### 4. Create or update the API key secret
-
-Create secret once:
-
-```powershell
-& $GCLOUD secrets create GOOGLE_API_KEY --project=$PROJECT_ID --replication-policy=automatic
-```
-
-Add a secret version:
-
-```powershell
-$tmp = [System.IO.Path]::GetTempFileName()
-Set-Content -Path $tmp -Value 'YOUR_GOOGLE_API_KEY' -NoNewline
-& $GCLOUD secrets versions add GOOGLE_API_KEY --project=$PROJECT_ID --data-file=$tmp
-Remove-Item $tmp
-```
-
-### 5. Grant runtime secret access
-
-```powershell
-& $GCLOUD projects add-iam-policy-binding $PROJECT_ID --member="serviceAccount:$RUNTIME_SA" --role="roles/secretmanager.secretAccessor"
-```
-
-### 6. Deploy MCP server
-
-Run from `deploy-to-cloud-run/mcp-server`:
-
-```powershell
-Set-Location 'c:\Users\Kumud\Downloads\careconnect\Agent\deploy-to-cloud-run\mcp-server'
-
-& $GCLOUD builds submit --tag gcr.io/$PROJECT_ID/careconnect-mcp-server
-
-& $GCLOUD run deploy $MCP_SERVICE --image gcr.io/$PROJECT_ID/careconnect-mcp-server --platform managed --region $REGION --allow-unauthenticated
-```
-
-### 7. Create local virtual environment for ADK CLI
-
-Run from the repo root `Agent`:
-
-```powershell
-Set-Location 'c:\Users\Kumud\Downloads\careconnect\Agent'
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install google-adk
 ```
 
-### 8. Deploy ADK UI
+---
 
-Run from `deploy-to-cloud-run`:
+## 2) Configure project and APIs (one-time)
 
-```powershell
-Set-Location 'c:\Users\Kumud\Downloads\careconnect\Agent\deploy-to-cloud-run'
-$env:Path = 'C:\Program Files (x86)\Google\Cloud SDK\google-cloud-sdk\bin;' + $env:Path
-
-& 'c:/Users/Kumud/Downloads/careconnect/Agent/.venv/Scripts/adk.exe' deploy cloud_run --project=$PROJECT_ID --region=$REGION --service_name=$UI_SERVICE --app_name=CareConnectApp --with_ui .\myAgent
-```
-
-Attach env vars and secret after deploy:
+Replace values if needed:
 
 ```powershell
-& $GCLOUD run services update $UI_SERVICE --project=$PROJECT_ID --region=$REGION --update-secrets GOOGLE_API_KEY=GOOGLE_API_KEY:latest --update-env-vars GOOGLE_GENAI_USE_VERTEXAI=false,MCP_SERVER_URL=$MCP_URL
-```
+$PROJECT_ID = "<YOUR_PROJECT_ID>"
+$REGION = "<YOUR_REGION>"
 
-### 9. Deploy A2A service
-
-Run from `deploy-to-cloud-run/myAgent`:
-
-```powershell
-Set-Location 'c:\Users\Kumud\Downloads\careconnect\Agent\deploy-to-cloud-run\myAgent'
-
-& $GCLOUD builds submit --tag gcr.io/$PROJECT_ID/careconnect-a2a
-
-& $GCLOUD run deploy $A2A_SERVICE --image gcr.io/$PROJECT_ID/careconnect-a2a --platform managed --region $REGION --allow-unauthenticated --set-secrets GOOGLE_API_KEY=GOOGLE_API_KEY:latest --set-env-vars GOOGLE_GENAI_USE_VERTEXAI=false,MCP_SERVER_URL=$MCP_URL
-```
-
-### 10. Verify live services
-
-```powershell
-Invoke-WebRequest -Uri 'https://careconnect-mcp-server-1023139347696.us-central1.run.app/mcp' -Method Get -UseBasicParsing
-Invoke-WebRequest -Uri 'https://careconnect-adk-ui-1023139347696.us-central1.run.app' -UseBasicParsing
-Invoke-WebRequest -Uri 'https://careconnect-a2a-1023139347696.us-central1.run.app/.well-known/agent.json' -UseBasicParsing
-```
-
-Notes:
-
-- `406` on `/mcp` is acceptable for a simple GET and confirms the endpoint exists.
-- `200` on the UI URL confirms the UI is up.
-- `200` on the agent card confirms the A2A service is up.
-
-### 11. Useful local operations
-
-Show Cloud Run services:
-
-```powershell
-& $GCLOUD run services list --project=$PROJECT_ID --region=$REGION
-```
-
-Describe one service:
-
-```powershell
-& $GCLOUD run services describe $UI_SERVICE --project=$PROJECT_ID --region=$REGION
-```
-
-Read recent ADK UI error logs:
-
-```powershell
-& $GCLOUD logging read "resource.type=cloud_run_revision AND resource.labels.service_name=careconnect-adk-ui AND severity>=ERROR" --project=$PROJECT_ID --limit=30 --format="value(timestamp,textPayload,jsonPayload.message)"
-```
-
-Read recent MCP logs:
-
-```powershell
-& $GCLOUD logging read "resource.type=cloud_run_revision AND resource.labels.service_name=careconnect-mcp-server" --project=$PROJECT_ID --limit=30 --format="value(timestamp,textPayload,jsonPayload.message)"
-```
-
-Read recent A2A logs:
-
-```powershell
-& $GCLOUD logging read "resource.type=cloud_run_revision AND resource.labels.service_name=careconnect-a2a" --project=$PROJECT_ID --limit=30 --format="value(timestamp,textPayload,jsonPayload.message)"
-```
-
-List secret versions:
-
-```powershell
-& $GCLOUD secrets versions list GOOGLE_API_KEY --project=$PROJECT_ID
-```
-
-Get the current service URLs:
-
-```powershell
-& $GCLOUD run services describe $MCP_SERVICE --project=$PROJECT_ID --region=$REGION --format="value(status.url)"
-& $GCLOUD run services describe $UI_SERVICE --project=$PROJECT_ID --region=$REGION --format="value(status.url)"
-& $GCLOUD run services describe $A2A_SERVICE --project=$PROJECT_ID --region=$REGION --format="value(status.url)"
+gcloud config set project $PROJECT_ID
+gcloud services enable `
+  run.googleapis.com `
+  cloudbuild.googleapis.com `
+  secretmanager.googleapis.com `
+  artifactregistry.googleapis.com `
+  aiplatform.googleapis.com `
+  alloydb.googleapis.com `
+  servicenetworking.googleapis.com `
+  compute.googleapis.com `
+  vpcaccess.googleapis.com
 ```
 
 ---
 
-## Google Cloud Shell / Google Cloud Console terminal commands
+## 3) Required cloud resources (one-time)
 
-Use this section when you are running commands from **Cloud Shell** in the Google Cloud Console.
+You must have these resources before deployment:
 
-### Cloud Shell prerequisites
+- AlloyDB cluster + primary instance
+- Database created (recommended: `careconnectdb`)
+- Serverless VPC connector in `us-central1` (recommended name: `careconnect-vpc-connector`)
+- Secret in Secret Manager for DB password (`ALLOYDB_DB_PASSWORD`)
 
-Make sure the source code is available inside Cloud Shell, for example under:
+For detailed setup steps, see:
 
-- `~/careconnect/Agent/deploy-to-cloud-run`
-
-If needed, upload the repo or clone it into Cloud Shell first.
-
-### 1. Set variables
-
-```bash
-export PROJECT_ID='agent-490407'
-export REGION='us-central1'
-export RUNTIME_SA='1023139347696-compute@developer.gserviceaccount.com'
-export MCP_SERVICE='careconnect-mcp-server'
-export UI_SERVICE='careconnect-adk-ui'
-export A2A_SERVICE='careconnect-a2a'
-export MCP_URL='https://careconnect-mcp-server-1023139347696.us-central1.run.app/mcp'
-
-gcloud config set project "$PROJECT_ID"
-```
-
-### 2. Enable required APIs
-
-```bash
-gcloud services enable \
-  run.googleapis.com \
-  cloudbuild.googleapis.com \
-  secretmanager.googleapis.com \
-  artifactregistry.googleapis.com \
-  iam.googleapis.com \
-  --project="$PROJECT_ID"
-```
-
-### 3. Create or update the API key secret
-
-Create secret once:
-
-```bash
-gcloud secrets create GOOGLE_API_KEY \
-  --project="$PROJECT_ID" \
-  --replication-policy=automatic
-```
-
-Add a secret version:
-
-```bash
-printf 'YOUR_GOOGLE_API_KEY' > /tmp/google_api_key.txt
-gcloud secrets versions add GOOGLE_API_KEY \
-  --project="$PROJECT_ID" \
-  --data-file=/tmp/google_api_key.txt
-rm /tmp/google_api_key.txt
-```
-
-### 4. Grant runtime secret access
-
-```bash
-gcloud projects add-iam-policy-binding "$PROJECT_ID" \
-  --member="serviceAccount:$RUNTIME_SA" \
-  --role="roles/secretmanager.secretAccessor"
-```
-
-### 5. Deploy MCP server
-
-```bash
-cd ~/careconnect/Agent/deploy-to-cloud-run/mcp-server
-
-gcloud builds submit --tag "gcr.io/$PROJECT_ID/careconnect-mcp-server"
-
-gcloud run deploy "$MCP_SERVICE" \
-  --image "gcr.io/$PROJECT_ID/careconnect-mcp-server" \
-  --platform managed \
-  --region "$REGION" \
-  --allow-unauthenticated
-```
-
-### 6. Create a virtual environment for ADK CLI
-
-```bash
-cd ~/careconnect/Agent
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-pip install google-adk
-```
-
-### 7. Deploy ADK UI
-
-```bash
-cd ~/careconnect/Agent/deploy-to-cloud-run
-
-./../.venv/bin/adk deploy cloud_run \
-  --project="$PROJECT_ID" \
-  --region="$REGION" \
-  --service_name="$UI_SERVICE" \
-  --app_name=CareConnectApp \
-  --with_ui \
-  ./myAgent
-```
-
-Attach env vars and secret after deploy:
-
-```bash
-gcloud run services update "$UI_SERVICE" \
-  --project="$PROJECT_ID" \
-  --region="$REGION" \
-  --update-secrets GOOGLE_API_KEY=GOOGLE_API_KEY:latest \
-  --update-env-vars "GOOGLE_GENAI_USE_VERTEXAI=false,MCP_SERVER_URL=$MCP_URL"
-```
-
-### 8. Deploy A2A service
-
-```bash
-cd ~/careconnect/Agent/deploy-to-cloud-run/myAgent
-
-gcloud builds submit --tag "gcr.io/$PROJECT_ID/careconnect-a2a"
-
-gcloud run deploy "$A2A_SERVICE" \
-  --image "gcr.io/$PROJECT_ID/careconnect-a2a" \
-  --platform managed \
-  --region "$REGION" \
-  --allow-unauthenticated \
-  --set-secrets GOOGLE_API_KEY=GOOGLE_API_KEY:latest \
-  --set-env-vars "GOOGLE_GENAI_USE_VERTEXAI=false,MCP_SERVER_URL=$MCP_URL"
-```
-
-### 9. Verify live services
-
-```bash
-curl -i 'https://careconnect-mcp-server-1023139347696.us-central1.run.app/mcp'
-curl -i 'https://careconnect-adk-ui-1023139347696.us-central1.run.app'
-curl -i 'https://careconnect-a2a-1023139347696.us-central1.run.app/.well-known/agent.json'
-```
-
-### 10. Useful Cloud Shell operations
-
-```bash
-gcloud run services list --project="$PROJECT_ID" --region="$REGION"
-
-gcloud run services describe "$UI_SERVICE" --project="$PROJECT_ID" --region="$REGION"
-
-gcloud logging read 'resource.type=cloud_run_revision AND resource.labels.service_name=careconnect-adk-ui AND severity>=ERROR' \
-  --project="$PROJECT_ID" \
-  --limit=30 \
-  --format='value(timestamp,textPayload,jsonPayload.message)'
-
-gcloud secrets versions list GOOGLE_API_KEY --project="$PROJECT_ID"
-```
+- `notes/FROM_SCRATCH_SETUP.md`
 
 ---
 
-## What to run for the most common tasks
+## 4) Deploy all services
 
-### First-time setup only
+From this folder (`New/deploy-to-cloud-run`), run:
 
-Run these once:
+```powershell
+./deploy_new.ps1 `
+   -ProjectId "<YOUR_PROJECT_ID>" `
+   -Region "<YOUR_REGION>" `
+   -AlloydbInstanceUri "projects/<YOUR_PROJECT_ID>/locations/<YOUR_REGION>/clusters/<YOUR_CLUSTER>/instances/<YOUR_INSTANCE>" `
+   -AlloydbDbName "<YOUR_DB_NAME>" `
+  -AlloydbDbUser "postgres" `
+  -AlloydbDbPassword "<YOUR_DB_PASSWORD>"
+```
 
-1. authenticate to Google Cloud
-2. set the project
-3. enable APIs
-4. create `GOOGLE_API_KEY` secret
-5. grant `roles/secretmanager.secretAccessor` to the runtime service account
+What this script deploys:
 
-### When you change `mcp-server/server.py`
-
-Run only the MCP deploy commands.
-
-### When you change `myAgent/agent.py` and want the ADK UI updated
-
-Run the ADK UI deploy command, then the Cloud Run service update command for env vars and secrets.
-
-### When you change A2A wrapper or A2A Docker image behavior
-
-Run the A2A deploy commands.
-
-### When you only want to check status
-
-Run the verification or log commands.
+- `careconnect-main-backend` from `mcp-server/`
+- `careconnect-mcp-server` from `mcp-tool-server/`
+- `careconnect-adk-ui` from `myAgent/`
 
 ---
 
-## Current notes
+## 5) Post-deploy backend network + secret checks
 
-- `.venv` is recommended for the ADK CLI flow.
-- `.venv` is not required for Docker-based Cloud Build deployments.
-- `406` on `/mcp` is acceptable for a simple GET check and confirms the MCP endpoint exists.
-- If the ADK UI looks stale after redeploy, open a fresh session or use an incognito window.
-- `myAgent/agent.py` should define `root_agent` only.
-- `myAgent/a2a_main.py` should wrap `root_agent` into `a2a_app` for the A2A container.
+After deployment, ensure backend service is configured with:
+
+- VPC connector: `careconnect-vpc-connector`
+- Egress: `private-ranges-only`
+- Secret mapping (recommended): `ALLOYDB_DB_PASSWORD=ALLOYDB_DB_PASSWORD:latest`
+
+> Note: `deploy_new.ps1` currently passes DB password via env var argument. For production, prefer secret mapping and avoid plaintext passwords in command history.
 
 ---
 
-## Current reference links
+## 6) Verify deployment
 
-- Google ADK codelab inspiration: `https://codelabs.developers.google.com/codelabs/currency-agent#0`
-- Google ADK sample inspiration: `https://github.com/google/adk-samples/tree/main/python%2Fagents%2Fcurrency-agent`
+```powershell
+# Backend health
+Invoke-RestMethod -Uri "https://careconnect-main-backend-1023139347696.us-central1.run.app/health"
+
+# UI availability
+Invoke-WebRequest -Uri "https://careconnect-adk-ui-1023139347696.us-central1.run.app/dev-ui/" -UseBasicParsing | Select-Object -ExpandProperty StatusCode
+
+# MCP endpoint reachability
+Invoke-WebRequest -Uri "https://careconnect-mcp-server-1023139347696.us-central1.run.app/mcp" -UseBasicParsing | Select-Object -ExpandProperty StatusCode
+```
+
+Expected:
+
+- Backend returns JSON with `status: ok`
+- UI returns HTTP `200`
+- MCP endpoint responds (status may vary by method, but service should be reachable)
+
+---
+
+## 7) Local `.env` notes
+
+Use `.env` only for local convenience. Keep real secrets out of git.
+
+Recommended values:
+
+- `GOOGLE_CLOUD_PROJECT=<YOUR_PROJECT_ID>`
+- `GOOGLE_CLOUD_LOCATION=<YOUR_REGION>`
+- `GOOGLE_GENAI_USE_VERTEXAI=true`
+- `ALLOYDB_INSTANCE_URI=projects/<YOUR_PROJECT_ID>/locations/<YOUR_REGION>/clusters/<YOUR_CLUSTER>/instances/<YOUR_INSTANCE>`
+- `ALLOYDB_DB_NAME=<YOUR_DB_NAME>`
+- `ALLOYDB_DB_USER=postgres`
+- `ALLOYDB_ENABLE_IAM_AUTH=false`
+
+---
+
+## 8) Common issues and quick fixes
+
+1. **`gcloud` not recognized**
+   - Restart terminal after Cloud SDK install or add Cloud SDK to `PATH`.
+
+2. **Backend root URL shows `Not Found`**
+   - Use `/health` instead of `/`.
+
+3. **DB write flows not persisting**
+   - Confirm workflow type is `new_prescription` (not only read-only flows).
+
+4. **AlloyDB connection errors from Cloud Run**
+   - Verify VPC connector attachment and private egress.
+
+5. **Secret-related runtime error**
+   - Ensure runtime service account has `roles/secretmanager.secretAccessor`.
+
+---
+
+## 9) Team onboarding checklist
+
+For teammate handover, share:
+
+1. This README
+2. `notes/FROM_SCRATCH_SETUP.md`
+3. Required IAM roles and project access
+4. Current service URLs
+
+Additional references:
+
+- `notes/TEAM_ONBOARDING.md`
+- `notes/SECURITY_GITHUB_CHECKLIST.md`
+- `notes/DEPLOY_STATUS_2026-04-06.md`

@@ -9,6 +9,8 @@ import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 import 'package:web_socket_channel/web_socket_channel.dart';
+import '../services/api_service.dart';
+import '../widgets/debug_overlay.dart';
 
 class AppColors {
   static const Color primary = Color(0xFF00897B);
@@ -85,6 +87,39 @@ class ChatSession {
   );
 }
 
+class MeetingNote {
+  final String id;
+  final String title;
+  final String rawTranscript;
+  final String summary;
+  final List<String> redFlags;
+  final DateTime? createdAt;
+  final DateTime? updatedAt;
+  final String status;
+
+  MeetingNote({
+    required this.id,
+    required this.title,
+    required this.rawTranscript,
+    required this.summary,
+    required this.redFlags,
+    required this.createdAt,
+    required this.updatedAt,
+    required this.status,
+  });
+
+  static MeetingNote fromMap(Map<String, dynamic> d) => MeetingNote(
+        id: d['id'] as String,
+        title: (d['title'] ?? 'Meeting Note').toString(),
+        rawTranscript: (d['rawTranscript'] ?? '').toString(),
+        summary: (d['summary'] ?? '').toString(),
+        redFlags: List<String>.from(d['redFlags'] ?? []),
+        createdAt: d['createdAt'] != null ? DateTime.tryParse(d['createdAt']) : null,
+        updatedAt: d['updatedAt'] != null ? DateTime.tryParse(d['updatedAt']) : null,
+        status: (d['status'] ?? 'active').toString(),
+      );
+}
+
 class ChatStorage {
   static const String _sessionsKey = 'cc_chat_sessions_v1';
 
@@ -110,8 +145,10 @@ class ChatStorage {
   static Future<void> save(List<ChatSession> sessions) async {
     final prefs = await SharedPreferences.getInstance();
     final limited = sessions.length > 30 ? sessions.sublist(0, 30) : sessions;
-    final raw = jsonEncode(limited.map((s) => s.toJson()).toList());
-    await prefs.setString(_sessionsKey, raw);
+    await prefs.setString(
+      _sessionsKey,
+      jsonEncode(limited.map((s) => s.toJson()).toList()),
+    );
   }
 
   static Future<void> deleteSession(String sessionId) async {
@@ -132,7 +169,7 @@ class _AIChatScreenState extends State<AIChatScreen>
     with TickerProviderStateMixin {
   static const String _backendBase = String.fromEnvironment(
     'CARECONNECT_WS_BASE',
-    defaultValue: 'ws://192.168.29.62:8081',
+    defaultValue: '',
   );
 
   final TextEditingController _controller = TextEditingController();
@@ -156,6 +193,30 @@ class _AIChatScreenState extends State<AIChatScreen>
   StreamSubscription? _channelSubscription;
   bool _disposed = false;
   String _userId = 'guest';
+  String _profileName = 'there';
+  Timer? _responseTimeoutTimer;
+  String? _lastConnectionError;
+  bool _showDebugOverlay = true;
+
+  List<MeetingNote> _meetingNotes = [];
+
+  Future<void> _loadMeetingNotes() async {
+    try {
+      final notes = await ApiService.getMeetingNotes();
+      if (mounted) setState(() => _meetingNotes = notes.map(MeetingNote.fromMap).toList());
+    } catch (_) {}
+  }
+
+  // Meeting notes / allergy safety
+  bool _isMeetingActive = false;
+  String? _activeMeetingNoteId;
+  String _meetingTranscriptBuffer = '';
+  Timer? _aiNotePersistDebounce;
+  String _lastPersistedAiLine = '';
+  bool _isSummarizingNote = false;
+
+  List<String> _allergies = [];
+  Set<String> _knownMedicineTerms = {};
 
   final List<String> _suggestedQuestions = [
     'Why is my BP high?',
@@ -164,6 +225,7 @@ class _AIChatScreenState extends State<AIChatScreen>
     'When should I exercise?',
     'What foods reduce BP?',
     'Can I skip my evening dose?',
+    'What doctor told in my last meeting?',
   ];
 
   @override
@@ -173,7 +235,15 @@ class _AIChatScreenState extends State<AIChatScreen>
     final u = FirebaseAuth.instance.currentUser;
     if (u != null) _userId = u.uid;
     _currentSessionId = DateTime.now().millisecondsSinceEpoch.toString();
-    _loadSessions().then((_) => _startNewSession());
+    _initializeChatContext();
+  }
+
+  Future<void> _initializeChatContext() async {
+    await _loadSessions();
+    await _loadPatientContext();
+    await _loadMeetingNotes();
+    if (!mounted) return;
+    _startNewSession();
   }
 
   Future<void> _loadSessions() async {
@@ -181,11 +251,53 @@ class _AIChatScreenState extends State<AIChatScreen>
     if (mounted) setState(() => _sessions = loaded);
   }
 
+  Future<void> _loadPatientContext() async {
+    User? user = FirebaseAuth.instance.currentUser;
+    if (user == null) {
+      for (int i = 0; i < 10; i++) {
+        await Future.delayed(const Duration(milliseconds: 500));
+        user = FirebaseAuth.instance.currentUser;
+        if (user != null) break;
+      }
+    }
+    if (user == null) return;
+    try {
+      final profile = await ApiService.getProfile();
+      final resolvedName = (profile['name'] ?? '').toString().trim().isNotEmpty
+          ? profile['name'].toString().trim()
+          : (user.displayName?.trim().isNotEmpty == true
+              ? user.displayName!.trim()
+              : (user.email?.split('@').first ?? 'there'));
+      final allergies = List<String>.from(profile['allergies'] ?? []);
+
+      final meds = await ApiService.getMedicines();
+      final terms = <String>{};
+      for (final m in meds) {
+        for (final key in ['name', 'genericName', 'brandName']) {
+          final val = (m[key] ?? '').toString().trim().toLowerCase();
+          if (val.isNotEmpty) terms.add(val);
+        }
+      }
+      if (mounted) {
+        setState(() {
+          _profileName = resolvedName;
+          _allergies = allergies;
+          _knownMedicineTerms = terms;
+        });
+      }
+    } catch (_) {
+      final fallback = FirebaseAuth.instance.currentUser?.displayName?.trim().isNotEmpty == true
+          ? FirebaseAuth.instance.currentUser!.displayName!.trim()
+          : (FirebaseAuth.instance.currentUser?.email?.split('@').first ?? 'there');
+      if (mounted) setState(() => _profileName = fallback);
+    }
+  }
+
   void _startNewSession({bool temporary = false}) {
     _saveCurrentSession();
+
     final newId = DateTime.now().millisecondsSinceEpoch.toString();
-    final u = FirebaseAuth.instance.currentUser;
-    final userName = u?.displayName ?? u?.email?.split('@').first ?? 'there';
+    final userName = _profileName.trim().isNotEmpty ? _profileName : 'there';
 
     setState(() {
       _currentSessionId = newId;
@@ -199,7 +311,7 @@ class _AIChatScreenState extends State<AIChatScreen>
           text:
               temporary
                   ? '⚡ Temporary chat — this conversation will be cleared when you close it.\n\nHello $userName! How can I help you today?'
-                  : 'Hello $userName! 👋 I\'m your AI health assistant.\n\nI can help you with:\n• Understanding your health data\n• Medicine information & interactions\n• Exercise and diet recommendations\n• Scheduling appointments\n\nHow can I help you today?',
+                  : 'Hello $userName! 👋 I\'m your AI health assistant.\n\nI can help you with:\n• Understanding your health data\n• Medicine information & interactions\n• Exercise and diet recommendations\n• Doctor meeting notes & summaries\n\nHow can I help you today?',
           isUser: false,
         ),
       );
@@ -271,43 +383,101 @@ class _AIChatScreenState extends State<AIChatScreen>
   }
 
   Future<void> _connectWebSocket() async {
-    final user = FirebaseAuth.instance.currentUser;
-    if (user == null) return;
+    print('[WS] Starting WebSocket connection...');
+    User? user = FirebaseAuth.instance.currentUser;
+    // Wait up to 5s for auth to restore if not ready yet
+    if (user == null) {
+      print('[WS] No user found, waiting for auth...');
+      for (int i = 0; i < 10; i++) {
+        await Future.delayed(const Duration(milliseconds: 500));
+        user = FirebaseAuth.instance.currentUser;
+        if (user != null) break;
+      }
+    }
+    if (user == null) {
+      print('[WS] ERROR: No user after waiting');
+      return;
+    }
+    print('[WS] User authenticated: ${user.uid}');
+
+    if (_backendBase.trim().isEmpty) {
+      print('[WS] ERROR: Backend URL not configured');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('AI backend URL not configured in this build.')),
+        );
+      }
+      return;
+    }
+    print('[WS] Backend base: $_backendBase');
 
     _userId = user.uid;
     final token = await user.getIdToken(true);
+    print('[WS] Got Firebase token: ${token?.substring(0, token.length > 20 ? 20 : token.length)}...');
 
     final baseUri = Uri.parse(_backendBase);
-    final wsScheme =
-        baseUri.scheme == 'https'
-            ? 'wss'
-            : (baseUri.scheme == 'http' ? 'ws' : baseUri.scheme);
+    final wsScheme = _backendBase.startsWith('wss') ? 'wss'
+        : _backendBase.startsWith('https') ? 'wss'
+        : 'ws';
 
     final wsUrl = Uri(
       scheme: wsScheme,
       host: baseUri.host,
-      port: baseUri.hasPort ? baseUri.port : null,
+      port: baseUri.hasPort ? baseUri.port : (wsScheme == 'wss' ? 443 : 80),
       path: '/ws/$_userId/$_currentSessionId',
       queryParameters: {'token': token},
     );
+    print('[WS] Connecting to: $wsUrl');
 
     try {
+      print('[WS] Creating WebSocket channel...');
       _channel = WebSocketChannel.connect(wsUrl);
+      print('[WS] Waiting for ready...');
+      await _channel!.ready.timeout(
+        const Duration(seconds: 30),
+        onTimeout: () {
+          print('[WS] ERROR: Connection timeout after 30 seconds');
+          throw TimeoutException('WebSocket connection timeout');
+        },
+      );
+      print('[WS] ✓ Connection established!');
       _channelSubscription = _channel?.stream.listen(
-        _handleBackendMessage,
+        (data) {
+          print('[WS] ← Received: ${data.toString().substring(0, data.toString().length > 100 ? 100 : data.toString().length)}...');
+          _handleBackendMessage(data);
+        },
         onError: (error) {
+          print('[WS] ERROR: Stream error: $error');
+          _cancelResponseTimeout();
           if (!_disposed && mounted) {
-            ScaffoldMessenger.of(
-              context,
-            ).showSnackBar(SnackBar(content: Text('Connection error: $error')));
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  'Connection error: $error',
+                ),
+              ),
+            );
           }
         },
-        onDone: () => _channel = null,
+        onDone: () {
+          print('[WS] Connection closed');
+          _cancelResponseTimeout();
+          _channel = null;
+        },
       );
-    } catch (e) {
+    } catch (e, stackTrace) {
+      print('[WS] ERROR: Failed to connect: $e');
+      print('[WS] Stack trace: $stackTrace');
       if (mounted) {
+        setState(() {
+          _lastConnectionError = e.toString();
+        });
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not connect to backend: $e')),
+          SnackBar(
+            content: Text(
+              'Could not connect to backend: $e',
+            ),
+          ),
         );
       }
     }
@@ -316,6 +486,8 @@ class _AIChatScreenState extends State<AIChatScreen>
   void _handleBackendMessage(dynamic data) {
     if (!mounted) return;
 
+    _cancelResponseTimeout();
+
     try {
       final message = jsonDecode(data as String) as Map<String, dynamic>;
       String newText = '';
@@ -323,9 +495,7 @@ class _AIChatScreenState extends State<AIChatScreen>
       if (message.containsKey('outputTranscription') &&
           message['outputTranscription'] != null) {
         final t = message['outputTranscription'];
-        if (t is Map && t['text'] is String) {
-          newText = t['text'] as String;
-        }
+        if (t is Map && t['text'] is String) newText = t['text'] as String;
       } else if (message['type'] == 'text' && message['text'] is String) {
         newText = message['text'] as String;
       }
@@ -342,9 +512,7 @@ class _AIChatScreenState extends State<AIChatScreen>
             _aiTranscriptSoFar = '';
           }
 
-          if (newText == _aiTranscriptSoFar) {
-            return;
-          }
+          if (newText == _aiTranscriptSoFar) return;
 
           if (newText.startsWith(_aiTranscriptSoFar)) {
             _aiTranscriptSoFar = newText;
@@ -363,24 +531,65 @@ class _AIChatScreenState extends State<AIChatScreen>
           );
         });
 
+        _scheduleAIMeetingPersist();
         _scrollToBottom();
         if (!_isTemporary) _saveCurrentSession();
       }
     } catch (_) {}
   }
 
-  void _sendMessage(String text) {
+  void _scheduleAIMeetingPersist() {
+    _aiNotePersistDebounce?.cancel();
+    _aiNotePersistDebounce = Timer(const Duration(milliseconds: 1200), () {
+      final text = _aiTranscriptSoFar.trim();
+      if (text.isEmpty || text == _lastPersistedAiLine) return;
+      _lastPersistedAiLine = text;
+      _appendMeetingLine('Doctor/AI', text);
+    });
+  }
+
+  Future<void> _sendMessage(String text) async {
     if (text.trim().isEmpty) return;
 
+    final trimmed = text.trim();
+
+    // Smart local retrieval from latest cloud notes.
+    final lower = trimmed.toLowerCase();
+    final asksMeetingRecall =
+        lower.contains('what doctor told') ||
+        lower.contains('doctor said') ||
+        lower.contains('last meeting') ||
+        lower.contains('meeting notes');
+
     setState(() {
-      _messages.add(ChatMessage(text: text.trim(), isUser: true));
+      _messages.add(ChatMessage(text: trimmed, isUser: true));
+    });
+    _appendMeetingLine('Patient', trimmed);
+
+    if (asksMeetingRecall) {
+      final recall = await _answerFromLatestMeetingNote();
+      if (!mounted) return;
+      setState(() {
+        _messages.add(ChatMessage(text: recall, isUser: false));
+      });
+      _scrollToBottom();
+      _controller.clear();
+      if (!_isTemporary) _saveCurrentSession();
+      _appendMeetingLine('Doctor/AI', recall);
+      return;
+    }
+
+    setState(() {
       _isAITyping = true;
       _activeAiMessageIndex = null;
       _aiTranscriptSoFar = '';
     });
 
     if (_channel != null) {
-      _channel!.sink.add(jsonEncode({'type': 'text', 'text': text.trim()}));
+      _channel!.sink.add(jsonEncode({'type': 'text', 'text': trimmed}));
+      _startResponseTimeout(
+        'The AI backend did not answer in time. Check that the backend is running and reachable from this phone.',
+      );
     } else {
       final isSignedIn = FirebaseAuth.instance.currentUser != null;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -398,6 +607,23 @@ class _AIChatScreenState extends State<AIChatScreen>
     _controller.clear();
     _scrollToBottom();
     if (!_isTemporary) _saveCurrentSession();
+  }
+
+  Future<String> _answerFromLatestMeetingNote() async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return 'Please sign in to access meeting notes.';
+    try {
+      final notes = await ApiService.getMeetingNotes();
+      if (notes.isEmpty) return 'I could not find any saved meeting notes yet. Start a meeting note first.';
+      final note = MeetingNote.fromMap(notes.first);
+      if (note.summary.trim().isNotEmpty) return 'From your latest meeting notes:\n\n${note.summary}';
+      final text = note.rawTranscript.trim();
+      if (text.isEmpty) return 'Your latest meeting note exists but has no transcript yet.';
+      final clipped = text.length > 1200 ? '${text.substring(0, 1200)}\n\n...' : text;
+      return 'From your latest meeting transcript:\n\n$clipped';
+    } catch (_) {
+      return 'Could not load meeting notes right now.';
+    }
   }
 
   Future<void> _toggleListening() async {
@@ -489,6 +715,12 @@ class _AIChatScreenState extends State<AIChatScreen>
         _activeAiMessageIndex = null;
         _aiTranscriptSoFar = '';
       });
+      _appendMeetingLine(
+        'Patient',
+        source == ImageSource.camera
+            ? '[Shared a camera image]'
+            : '[Shared a gallery image]',
+      );
 
       _scrollToBottom();
 
@@ -510,10 +742,22 @@ class _AIChatScreenState extends State<AIChatScreen>
 
       _channel!.sink.add(
         jsonEncode({
+          'type': 'text',
+          'text':
+              'Please analyze this uploaded image. If it is a prescription, medical report, medicine box, or test result, explain what you can see in simple language and highlight any important medical details.',
+        }),
+      );
+
+      _channel!.sink.add(
+        jsonEncode({
           'type': 'image',
           'data': base64Encode(bytes),
           'mimeType': mimeType,
         }),
+      );
+
+      _startResponseTimeout(
+        'The uploaded image was sent, but the AI did not respond. This usually means the backend is unreachable or the build points to the wrong server.',
       );
     } catch (_) {
       if (mounted && !_disposed) {
@@ -532,6 +776,275 @@ class _AIChatScreenState extends State<AIChatScreen>
     }
   }
 
+  Future<void> _startMeetingNote() async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Please sign in to start meeting notes.')));
+      return;
+    }
+    try {
+      final now = DateTime.now();
+      final title =
+          'Meeting ${now.day}/${now.month}/${now.year} ${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+      final id = await ApiService.createMeetingNote({
+        'title': title,
+        'raw_transcript': '',
+        'summary': '',
+        'red_flags': <String>[],
+        'status': 'active',
+        'session_id': _currentSessionId,
+      });
+      if (!mounted) return;
+      setState(() {
+        _isMeetingActive = true;
+        _activeMeetingNoteId = id;
+        _meetingTranscriptBuffer = '';
+        _lastPersistedAiLine = '';
+      });
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('📝 Meeting note started.')));
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Could not start meeting note: $e')));
+    }
+  }
+
+  Future<void> _endMeetingNote() async {
+    final noteId = _activeMeetingNoteId;
+    if (noteId == null) return;
+    try {
+      await ApiService.updateMeetingNote(noteId, {
+        'raw_transcript': _meetingTranscriptBuffer,
+        'summary': '',
+        'red_flags': <String>[],
+        'status': 'completed',
+        'session_id': _currentSessionId,
+      });
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() { _isMeetingActive = false; _activeMeetingNoteId = null; });
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('✅ Meeting note ended and saved.')));
+  }
+
+  Future<void> _appendMeetingLine(String speaker, String text) async {
+    if (!_isMeetingActive) return;
+    final noteId = _activeMeetingNoteId;
+    if (noteId == null) return;
+    final line = '[${_timeOfDay(DateTime.now())}] $speaker: ${text.trim()}';
+    if (line.trim().isEmpty) return;
+    _meetingTranscriptBuffer = _meetingTranscriptBuffer.isEmpty
+        ? line
+        : '$_meetingTranscriptBuffer\n$line';
+    final flags = _detectAllergyFlags(text);
+    try {
+      await ApiService.updateMeetingNote(noteId, {
+        'raw_transcript': _meetingTranscriptBuffer,
+        'summary': '',
+        'red_flags': flags,
+        'status': 'active',
+        'session_id': _currentSessionId,
+      });
+    } catch (_) {}
+  }
+
+  List<String> _detectAllergyFlags(String text) {
+    final lower = text.toLowerCase();
+    final hasMedicineContext =
+        lower.contains('prescribe') ||
+        lower.contains('medicine') ||
+        lower.contains('tablet') ||
+        lower.contains('capsule') ||
+        lower.contains('dose') ||
+        _knownMedicineTerms.any((m) => lower.contains(m));
+
+    if (!hasMedicineContext) return const [];
+
+    final flags = <String>[];
+    for (final allergy in _allergies) {
+      final a = allergy.toLowerCase().trim();
+      if (a.isEmpty) continue;
+      if (lower.contains(a)) {
+        flags.add(
+          'Possible allergy conflict: "$allergy" appears in medication discussion.',
+        );
+      }
+    }
+    return flags.toSet().toList();
+  }
+
+  Future<void> _summarizeMeetingNote(MeetingNote note) async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Please sign in to summarize notes.')));
+      return;
+    }
+    final transcript = note.rawTranscript.trim();
+    if (transcript.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('This note has no transcript yet.')));
+      return;
+    }
+    setState(() => _isSummarizingNote = true);
+    try {
+      final result = await ApiService.summarizeNote(transcript, _allergies);
+      final summary = (result['summary'] ?? '').toString().trim().isNotEmpty
+          ? result['summary'].toString().trim()
+          : _fallbackSummary(transcript);
+      final redFlags = List<String>.from(result['red_flags'] ?? []);
+      await ApiService.updateMeetingNote(note.id, {
+        'raw_transcript': note.rawTranscript,
+        'summary': summary,
+        'red_flags': redFlags,
+        'status': note.status,
+        'session_id': _currentSessionId,
+      });
+      await _loadMeetingNotes();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('✅ Meeting summary saved.')));
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Could not summarize note right now.')));
+    } finally {
+      if (mounted) setState(() => _isSummarizingNote = false);
+    }
+  }
+
+  String _fallbackSummary(String transcript) {
+    final lines =
+        transcript
+            .split('\n')
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList();
+    if (lines.isEmpty) return 'No transcript available to summarize.';
+    final preview = lines.take(8).map((e) => '- $e').join('\n');
+    return 'Summary (fallback):\n$preview${lines.length > 8 ? '\n- ...' : ''}';
+  }
+
+  void _openMeetingNoteSheet(MeetingNote note) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      builder: (_) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  note.title,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Status: ${note.status}',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                if (note.redFlags.isNotEmpty)
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: AppColors.accent.withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          '⚠️ Red flags',
+                          style: TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        const SizedBox(height: 4),
+                        ...note.redFlags.map(
+                          (f) => Text(
+                            '• $f',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                if (note.redFlags.isNotEmpty) const SizedBox(height: 12),
+                Text(
+                  note.summary.trim().isEmpty
+                      ? 'No summary yet.'
+                      : note.summary,
+                  style: const TextStyle(fontSize: 13, height: 1.4),
+                ),
+                const SizedBox(height: 12),
+                if (note.rawTranscript.trim().isNotEmpty)
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 220),
+                    child: SingleChildScrollView(
+                      child: SelectableText(
+                        note.rawTranscript,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed:
+                            _isSummarizingNote
+                                ? null
+                                : () => _summarizeMeetingNote(note),
+                        icon: const Icon(Icons.summarize_outlined),
+                        label: Text(
+                          _isSummarizingNote ? 'Summarizing...' : 'Summarize',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: () {
+                          Navigator.pop(context);
+                          _sendMessage('What doctor told in my last meeting?');
+                        },
+                        icon: const Icon(Icons.chat_bubble_outline),
+                        label: const Text('Ask from note'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  String _timeOfDay(DateTime dt) {
+    final h = dt.hour.toString().padLeft(2, '0');
+    final m = dt.minute.toString().padLeft(2, '0');
+    final s = dt.second.toString().padLeft(2, '0');
+    return '$h:$m:$s';
+  }
+
   void _scrollToBottom() {
     Future.delayed(const Duration(milliseconds: 100), () {
       if (_scrollController.hasClients) {
@@ -544,10 +1057,28 @@ class _AIChatScreenState extends State<AIChatScreen>
     });
   }
 
+  void _startResponseTimeout(String message) {
+    _responseTimeoutTimer?.cancel();
+    _responseTimeoutTimer = Timer(const Duration(seconds: 60), () {
+      if (!mounted || !_isAITyping) return;
+      setState(() => _isAITyping = false);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    });
+  }
+
+  void _cancelResponseTimeout() {
+    _responseTimeoutTimer?.cancel();
+    _responseTimeoutTimer = null;
+  }
+
   @override
   void dispose() {
     _disposed = true;
     _saveCurrentSession();
+    _aiNotePersistDebounce?.cancel();
+    _cancelResponseTimeout();
     _channelSubscription?.cancel();
     _controller.dispose();
     _scrollController.dispose();
@@ -580,12 +1111,17 @@ class _AIChatScreenState extends State<AIChatScreen>
               ),
             ),
             Text(
-              _isTemporary
-                  ? 'Not saved • closes when you leave'
-                  : 'Online • Ready to help',
+              _isMeetingActive
+                  ? '📝 Meeting note active (cloud)'
+                  : (_isTemporary
+                      ? 'Not saved • closes when you leave'
+                      : 'Online • Ready to help'),
               style: TextStyle(
                 fontSize: 11,
-                color: _isTemporary ? AppColors.accent : Colors.green,
+                color:
+                    _isMeetingActive
+                        ? AppColors.primary
+                        : (_isTemporary ? AppColors.accent : Colors.green),
               ),
             ),
           ],
@@ -593,6 +1129,26 @@ class _AIChatScreenState extends State<AIChatScreen>
         backgroundColor: Colors.white,
         elevation: 1,
         actions: [
+          IconButton(
+            icon: Icon(
+              _showDebugOverlay ? Icons.bug_report : Icons.bug_report_outlined,
+              color: AppColors.textPrimary,
+            ),
+            tooltip: 'Toggle debug info',
+            onPressed: () => setState(() => _showDebugOverlay = !_showDebugOverlay),
+          ),
+          IconButton(
+            icon: Icon(
+              _isMeetingActive
+                  ? Icons.stop_circle_outlined
+                  : Icons.note_add_outlined,
+              color:
+                  _isMeetingActive ? AppColors.accent : AppColors.textPrimary,
+            ),
+            tooltip:
+                _isMeetingActive ? 'End meeting note' : 'Start meeting note',
+            onPressed: _isMeetingActive ? _endMeetingNote : _startMeetingNote,
+          ),
           IconButton(
             icon: const Icon(
               Icons.add_comment_outlined,
@@ -603,51 +1159,64 @@ class _AIChatScreenState extends State<AIChatScreen>
           ),
         ],
       ),
-      body: Column(
+      body: Stack(
         children: [
-          if (_isTemporary)
-            Container(
-              width: double.infinity,
-              color: AppColors.accent.withValues(alpha: 0.08),
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-              child: const Row(
-                children: [
-                  Icon(Icons.flash_on, size: 14, color: AppColors.accent),
-                  SizedBox(width: 6),
-                  Text(
-                    'Temporary mode — this chat will not be saved.',
-                    style: TextStyle(fontSize: 11, color: AppColors.accent),
+          Column(
+            children: [
+              if (_isTemporary)
+                Container(
+                  width: double.infinity,
+                  color: AppColors.accent.withValues(alpha: 0.08),
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                  child: const Row(
+                    children: [
+                      Icon(Icons.flash_on, size: 14, color: AppColors.accent),
+                      SizedBox(width: 6),
+                      Text(
+                        'Temporary mode — this chat will not be saved.',
+                        style: TextStyle(fontSize: 11, color: AppColors.accent),
+                      ),
+                    ],
                   ),
-                ],
+                ),
+              Expanded(
+                child: ListView.builder(
+                  controller: _scrollController,
+                  padding: const EdgeInsets.all(16),
+                  itemCount:
+                      _messages.length +
+                      (_isAITyping ? 1 : 0) +
+                      (_messages.length <= 1 ? 1 : 0),
+                  itemBuilder: (context, index) {
+                    if (_messages.length <= 1 && index == _messages.length) {
+                      return _buildSuggestions();
+                    }
+                    if (_isAITyping && index == _messages.length) {
+                      return _buildTypingIndicator();
+                    }
+                    if (index >= _messages.length) return const SizedBox();
+                    return _buildMessageBubble(_messages[index]);
+                  },
+                ),
               ),
-            ),
-          Expanded(
-            child: ListView.builder(
-              controller: _scrollController,
-              padding: const EdgeInsets.all(16),
-              itemCount:
-                  _messages.length +
-                  (_isAITyping ? 1 : 0) +
-                  (_messages.length <= 1 ? 1 : 0),
-              itemBuilder: (context, index) {
-                if (_messages.length <= 1 && index == _messages.length) {
-                  return _buildSuggestions();
-                }
-                if (_isAITyping && index == _messages.length) {
-                  return _buildTypingIndicator();
-                }
-                if (index >= _messages.length) return const SizedBox();
-                return _buildMessageBubble(_messages[index]);
-              },
-            ),
+              _buildInputArea(),
+            ],
           ),
-          _buildInputArea(),
+          if (_showDebugOverlay)
+            DebugOverlay(
+              backendUrl: _backendBase,
+              userId: _userId,
+              isConnected: _channel != null,
+              lastError: _lastConnectionError,
+            ),
         ],
       ),
     );
   }
 
   Widget _buildDrawer() {
+    final user = FirebaseAuth.instance.currentUser;
+
     return Drawer(
       backgroundColor: Colors.white,
       child: SafeArea(
@@ -662,7 +1231,7 @@ class _AIChatScreenState extends State<AIChatScreen>
                 border: Border(bottom: BorderSide(color: Colors.grey.shade200)),
               ),
               child: const Text(
-                '💬 Chats',
+                '💬 Chats & Notes',
                 style: TextStyle(
                   fontSize: 18,
                   fontWeight: FontWeight.bold,
@@ -689,99 +1258,165 @@ class _AIChatScreenState extends State<AIChatScreen>
                 _startNewSession(temporary: true);
               },
             ),
-            Divider(color: Colors.grey.shade200, height: 1),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 12, 16, 6),
-              child: Text(
-                'PREVIOUS CHATS',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.bold,
-                  color: AppColors.textSecondary,
-                  letterSpacing: 0.8,
-                ),
-              ),
+            _drawerActionTile(
+              icon:
+                  _isMeetingActive
+                      ? Icons.stop_circle_outlined
+                      : Icons.note_add_outlined,
+              label:
+                  _isMeetingActive ? 'End Meeting Note' : 'Start Meeting Note',
+              color: _isMeetingActive ? AppColors.accent : AppColors.secondary,
+              subtitle: 'Stores raw doctor-patient notes in cloud',
+              onTap: () async {
+                Navigator.pop(context);
+                if (_isMeetingActive) {
+                  await _endMeetingNote();
+                } else {
+                  await _startMeetingNote();
+                }
+              },
             ),
+            Divider(color: Colors.grey.shade200, height: 1),
             Expanded(
-              child:
-                  _sessions.isEmpty
-                      ? const Center(
-                        child: Padding(
-                          padding: EdgeInsets.all(24),
-                          child: Text(
-                            'No previous chats yet.\nStart a new chat above.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
+              child: ListView(
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(16, 12, 16, 6),
+                    child: Text(
+                      'PREVIOUS CHATS',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: AppColors.textSecondary,
+                        letterSpacing: 0.8,
+                      ),
+                    ),
+                  ),
+                  if (_sessions.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 6,
+                      ),
+                      child: Text(
+                        'No previous chats yet.',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                    )
+                  else
+                    ..._sessions.map((session) {
+                      final isActive = session.id == _currentSessionId;
+                      return Dismissible(
+                        key: Key('chat_${session.id}'),
+                        direction: DismissDirection.endToStart,
+                        background: Container(
+                          alignment: Alignment.centerRight,
+                          padding: const EdgeInsets.only(right: 16),
+                          color: AppColors.accent.withValues(alpha: 0.15),
+                          child: const Icon(
+                            Icons.delete_outline,
+                            color: AppColors.accent,
+                          ),
+                        ),
+                        onDismissed: (_) => _deleteSession(session.id),
+                        child: ListTile(
+                          selected: isActive,
+                          selectedTileColor: AppColors.primary.withValues(
+                            alpha: 0.07,
+                          ),
+                          leading: CircleAvatar(
+                            radius: 18,
+                            backgroundColor:
+                                isActive
+                                    ? AppColors.primary
+                                    : AppColors.secondary.withValues(
+                                      alpha: 0.1,
+                                    ),
+                            child: Icon(
+                              Icons.chat_bubble_outline,
+                              size: 16,
+                              color:
+                                  isActive ? Colors.white : AppColors.secondary,
+                            ),
+                          ),
+                          title: Text(
+                            session.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
                               fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          subtitle: Text(
+                            _formatDate(session.createdAt),
+                            style: const TextStyle(
+                              fontSize: 11,
                               color: AppColors.textSecondary,
                             ),
                           ),
+                          onTap: () {
+                            Navigator.pop(context);
+                            _loadSession(session);
+                          },
                         ),
-                      )
-                      : ListView.builder(
-                        itemCount: _sessions.length,
-                        itemBuilder: (context, i) {
-                          final session = _sessions[i];
-                          final isActive = session.id == _currentSessionId;
-                          return Dismissible(
-                            key: Key(session.id),
-                            direction: DismissDirection.endToStart,
-                            background: Container(
-                              alignment: Alignment.centerRight,
-                              padding: const EdgeInsets.only(right: 16),
-                              color: AppColors.accent.withValues(alpha: 0.15),
-                              child: const Icon(
-                                Icons.delete_outline,
-                                color: AppColors.accent,
-                              ),
-                            ),
-                            onDismissed: (_) => _deleteSession(session.id),
-                            child: ListTile(
-                              selected: isActive,
-                              selectedTileColor: AppColors.primary.withValues(
-                                alpha: 0.07,
-                              ),
-                              leading: CircleAvatar(
-                                radius: 18,
-                                backgroundColor:
-                                    isActive
-                                        ? AppColors.primary
-                                        : AppColors.secondary.withValues(
-                                          alpha: 0.1,
-                                        ),
-                                child: Icon(
-                                  Icons.chat_bubble_outline,
-                                  size: 16,
-                                  color:
-                                      isActive
-                                          ? Colors.white
-                                          : AppColors.secondary,
-                                ),
-                              ),
-                              title: Text(
-                                session.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                              subtitle: Text(
-                                _formatDate(session.createdAt),
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  color: AppColors.textSecondary,
-                                ),
-                              ),
-                              onTap: () {
-                                Navigator.pop(context);
-                                _loadSession(session);
-                              },
-                            ),
-                          );
-                        },
+                      );
+                    }),
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(16, 16, 16, 6),
+                    child: Text(
+                      'MEETING NOTES (CLOUD)',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: AppColors.textSecondary,
+                        letterSpacing: 0.8,
                       ),
+                    ),
+                  ),
+                  if (user == null)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                      child: Text('Sign in to view meeting notes.',
+                          style: TextStyle(fontSize: 12, color: AppColors.textSecondary)),
+                    )
+                  else if (_meetingNotes.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                      child: Text('No meeting notes yet. Start one from above.',
+                          style: TextStyle(fontSize: 12, color: AppColors.textSecondary)),
+                    )
+                  else
+                    ..._meetingNotes.map((n) => ListTile(
+                          leading: CircleAvatar(
+                            radius: 16,
+                            backgroundColor: n.redFlags.isNotEmpty
+                                ? AppColors.accent.withValues(alpha: 0.2)
+                                : AppColors.primary.withValues(alpha: 0.12),
+                            child: Icon(
+                              n.redFlags.isNotEmpty
+                                  ? Icons.warning_amber_outlined
+                                  : Icons.note_alt_outlined,
+                              size: 16,
+                              color: n.redFlags.isNotEmpty ? AppColors.accent : AppColors.primary,
+                            ),
+                          ),
+                          title: Text(n.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                          subtitle: Text(
+                            '${_formatDate(n.updatedAt ?? n.createdAt ?? DateTime.now())}'
+                            '${n.redFlags.isNotEmpty ? ' • ${n.redFlags.length} red flag(s)' : ''}',
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                          onTap: () => _openMeetingNoteSheet(n),
+                        )),
+                ],
+              ),
             ),
           ],
         ),

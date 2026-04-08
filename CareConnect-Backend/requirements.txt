@@ -4,4 +4,5 @@ python-dotenv
 google-adk
 google-cloud-aiplatform
 google-genai
-firebase-admin==6.6.0
+google-cloud-alloydb-connector[pg8000]
+pg8000

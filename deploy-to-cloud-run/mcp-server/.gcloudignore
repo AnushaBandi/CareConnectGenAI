@@ -1,3 +1,5 @@
 *
 !Dockerfile
+!main.py
 !server.py
+!requirements.txt

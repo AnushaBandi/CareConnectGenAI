@@ -1,18 +1,13 @@
-# Use a lightweight Python 3.10+ image
-FROM python:3.10-slim
+FROM python:3.11-slim
 
-# Set working directory
 WORKDIR /app
 
-# Install dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application code
-COPY main.py .
+COPY . .
 
-# Cloud Run expects the service to listen on the PORT environment variable
 ENV PORT=8080
+ENV PYTHONUNBUFFERED=1
 
-# Run the FastAPI server using uvicorn
-CMD ["python", "main.py"]
+CMD exec uvicorn main:app --host 0.0.0.0 --port ${PORT}

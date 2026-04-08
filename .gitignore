@@ -139,6 +139,7 @@ google-services.json
 *.keystore
 *.jks
 key.properties
+docs/
 
 # Temp
 tmp/

@@ -4,8 +4,8 @@ import 'dart:io';
 import 'dart:async';
 import 'dart:convert';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
+import '../services/api_service.dart';
 
 class AppColors {
   static const Color primary = Color(0xFF00897B);
@@ -54,7 +54,7 @@ class PrescriptionScannerScreen extends StatefulWidget {
 class _PrescriptionScannerScreenState extends State<PrescriptionScannerScreen> {
   static const String _backendBase = String.fromEnvironment(
     'CARECONNECT_WS_BASE',
-    defaultValue: 'ws://192.168.29.62:8081',
+    defaultValue: '',
   );
 
   File? _capturedImage;
@@ -143,6 +143,12 @@ class _PrescriptionScannerScreenState extends State<PrescriptionScannerScreen> {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) {
       throw Exception('Please sign in before scanning prescription.');
+    }
+
+    if (_backendBase.trim().isEmpty) {
+      throw Exception(
+        'AI backend is not configured in this build. Rebuild with CARECONNECT_WS_BASE pointing to a reachable backend.',
+      );
     }
 
     final token = await user.getIdToken(true);
@@ -871,9 +877,8 @@ class _PrescriptionScannerScreenState extends State<PrescriptionScannerScreen> {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) {
       if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Please sign in first.')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('Please sign in first.')));
       }
       return;
     }
@@ -882,45 +887,32 @@ class _PrescriptionScannerScreenState extends State<PrescriptionScannerScreen> {
     if (selectedMeds.isEmpty) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Select at least one medicine to add.')),
-        );
+            const SnackBar(content: Text('Select at least one medicine to add.')));
       }
       return;
     }
 
     setState(() => _isSaving = true);
     try {
-      final medsCollection = FirebaseFirestore.instance
-          .collection('users')
-          .doc(user.uid)
-          .collection('medicines');
-
-      final batch = FirebaseFirestore.instance.batch();
       for (final med in selectedMeds) {
-        final docRef = medsCollection.doc();
-        batch.set(docRef, {
+        await ApiService.addMedicine({
           'name': med.name,
-          'genericName': med.genericName,
-          'brandName': med.brandName,
+          'generic_name': med.genericName,
+          'brand_name': med.brandName,
           'dosage': med.dosage,
           'frequency': med.frequency,
           'duration': med.duration.isEmpty ? 'Unknown' : med.duration,
           'confidence': med.confidence,
-          'interactionWarning': med.interactionWarning,
+          'interaction_warning': med.interactionWarning ?? '',
           'source': 'prescription_scan',
-          'addedAt': FieldValue.serverTimestamp(),
-          'updatedAt': FieldValue.serverTimestamp(),
         });
       }
-      await batch.commit();
 
       if (!mounted) return;
       setState(() => _isSaving = false);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            '✅ ${selectedMeds.length} medicine(s) added to your profile!',
-          ),
+          content: Text('✅ ${selectedMeds.length} medicine(s) added to your profile!'),
           backgroundColor: AppColors.success,
         ),
       );
