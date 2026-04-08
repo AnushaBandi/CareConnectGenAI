@@ -1,10 +1,12 @@
 # CareConnect
 
-AI-powered healthcare assistant with a Flutter mobile app, real-time Gemini-backed chat backend, prescription analysis, and cloud-deployed agent services (MCP + ADK UI + A2A) on Google Cloud Run.
+AI-powered healthcare assistant with a Flutter mobile app, multi-agent orchestration backend with AlloyDB, prescription analysis, and cloud-deployed services on Google Cloud Run.
+
+**GitHub Repository**: https://github.com/AnushaBandi/CareConnectGenAI
 
 > [!IMPORTANT]
 > **Security first:** this repository does **not** ship with usable private credentials.
-> You must configure **your own** API keys, Firebase config, service-account credentials, and environment variables before running.
+> You must configure **your own** API keys, Firebase config, service-account credentials, AlloyDB credentials, and environment variables before running.
 > Never commit real keys/tokens/secrets to GitHub.
 
 > [!TIP]
@@ -57,13 +59,22 @@ CareConnect helps by turning these into actionable, persistent records and an al
 ### Backend (`CareConnect-Backend`)
 
 - FastAPI + WebSocket endpoint: `/ws/{user_id}/{session_id}`
-- Gemini ADK live runner for streaming responses
-- Firebase token verification (optional bypass in local dev)
+- Multi-agent orchestration with Google ADK:
+  - **careconnect_orchestrator** (primary coordinator)
+  - **prescription_agent** (prescription analysis)
+  - **reminder_agent** (medication reminders)
+  - **health_records_agent** (medical records)
+  - **notes_agent** (doctor notes)
+- Gemini 2.0 Flash Live model for streaming responses
+- AlloyDB PostgreSQL database with 5 tables:
+  - `users`, `prescriptions`, `medications`, `reminders`, `doctor_notes`
+- Firebase token verification (optional bypass with `SKIP_TOKEN_VERIFY=true`)
 - Health endpoint: `/health`
+- Session management with persistent storage
 
 ### Cloud agent stack (`deploy-to-cloud-run`)
 
-- MCP server (tool layer)
+- MCP server with 7+ tools (tool layer)
 - ADK Web UI service (chat interface)
 - A2A service (machine-to-machine agent access)
 
@@ -85,6 +96,9 @@ The CareConnect agent is designed to be a practical healthcare assistant (not a 
 - `summarize_medical_report`
 - `check_medicine_interactions`
 - `set_medicine_reminder`
+- `get_user_medications`
+- `save_doctor_notes`
+- `query_health_records`
 
 ### Capability snapshot (practical)
 
@@ -103,15 +117,17 @@ The CareConnect agent is designed to be a practical healthcare assistant (not a 
 ## Architecture at a glance
 
 - **Flutter app** → Firebase Auth/Firestore + WebSocket backend
-- **Backend** → ADK + Gemini live model
+- **Backend** → Multi-agent orchestration (1 orchestrator + 4 sub-agents) + ADK + Gemini 2.0 Flash Live
+- **Database** → AlloyDB PostgreSQL (5 tables for structured healthcare data)
 - **Cloud deployment**:
+  - Backend on Cloud Run (WebSocket + REST)
   - MCP server on Cloud Run
   - ADK UI on Cloud Run
   - A2A service on Cloud Run
 
 ---
 
-## Step-by-step: run on your Android phone (Redmi)
+## Step-by-step: run on your Android phone
 
 This is the fastest local flow used in this repo.
 
@@ -121,13 +137,25 @@ This is the fastest local flow used in this repo.
 - Android SDK + ADB
 - USB debugging enabled on phone
 - Firebase files already configured in app (present in this repo)
+- Python 3.9+ for backend
+- AlloyDB instance configured (or use cloud-deployed backend)
 
 Before first run, configure your Firebase project:
 - Generate `firebase_options.dart` using FlutterFire CLI **or** fill the placeholders in `careconnect_app/lib/firebase_options.dart`
 - Add your own `google-services.json` to `careconnect_app/android/app/`
 - (If using iOS) add your own `GoogleService-Info.plist`
 
-### 2) Start backend locally
+### 2) Option A: Use cloud-deployed backend (recommended)
+
+Skip local backend setup and use the live backend:
+
+```powershell
+Set-Location "<path-to-repo>\careconnect_app"
+flutter pub get
+flutter run -d <android-device-id> --dart-define=CARECONNECT_WS_BASE=wss://careconnect-backend-914880672983.us-central1.run.app
+```
+
+### 2) Option B: Start backend locally
 
 From project root:
 
@@ -136,6 +164,22 @@ Set-Location "<path-to-repo>\CareConnect-Backend"
 if (-not (Test-Path ".\venv\Scripts\python.exe")) { python -m venv venv }
 .\venv\Scripts\python.exe -m pip install --upgrade pip
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Configure `.env` file with your AlloyDB credentials:
+```
+GCP_PROJECT_ID=careconnectgenai
+GCP_REGION=us-central1
+ALLOYDB_CLUSTER=careconnect-cluster
+ALLOYDB_INSTANCE=careconnect-instance
+ALLOYDB_DB_NAME=careconnect
+ALLOYDB_DB_USER=postgres
+ALLOYDB_DB_PASSWORD=<your-password>
+SKIP_TOKEN_VERIFY=true
+```
+
+Run backend:
+```powershell
 .\venv\Scripts\python.exe main.py
 ```
 
@@ -148,19 +192,21 @@ adb start-server
 adb devices -l
 ```
 
-You should see your device id (example: `<android-device-id>`).
+You should see your device id (example: `RZCW7044REB`).
 
 ### 4) Run Flutter app on phone
 
-Use your backend WS base URL when launching:
-
+For local backend:
 ```powershell
 Set-Location "<path-to-repo>\careconnect_app"
 flutter pub get
 flutter run -d <android-device-id> --dart-define=CARECONNECT_WS_BASE=ws://<your-local-ip>:8081
 ```
 
-> Replace device id if different.
+For cloud backend:
+```powershell
+flutter run -d <android-device-id> --dart-define=CARECONNECT_WS_BASE=wss://careconnect-backend-914880672983.us-central1.run.app
+```
 
 ### 5) Verify app behavior
 
@@ -168,7 +214,8 @@ flutter run -d <android-device-id> --dart-define=CARECONNECT_WS_BASE=ws://<your-
 - AI chat opens and sends text
 - Camera/gallery image goes to AI chat
 - Prescription scan extracts medicines
-- “My Medicines” shows Firestore-linked records and delete works
+- "My Medicines" shows Firestore-linked records and delete works
+- Multi-agent responses in chat (orchestrator coordinates sub-agents)
 
 ---
 
@@ -183,24 +230,37 @@ flutter run -d <android-device-id> --dart-define=CARECONNECT_WS_BASE=ws://<your-
 
 ## Google Cloud deployment status and public access
 
-Current live services are deployed on Google Cloud Run.
+Current live services are deployed on Google Cloud Run (Project: `careconnectgenai`).
 
 ### Live endpoints
 
-- MCP endpoint:  
-  `https://careconnect-mcp-server-1023139347696.us-central1.run.app/mcp`
-- ADK Web UI:  
-  `https://careconnect-adk-ui-1023139347696.us-central1.run.app`
-- A2A service:  
-  `https://careconnect-a2a-1023139347696.us-central1.run.app`
-- A2A agent card:  
-  `https://careconnect-a2a-1023139347696.us-central1.run.app/.well-known/agent.json`
+- **Backend (WebSocket + REST)**:  
+  `https://careconnect-backend-914880672983.us-central1.run.app`  
+  WebSocket: `wss://careconnect-backend-914880672983.us-central1.run.app/ws/{user_id}/{session_id}`  
+  Health: `https://careconnect-backend-914880672983.us-central1.run.app/health`
+
+- **MCP Server**:  
+  `https://careconnect-mcp-server-914880672983.us-central1.run.app/mcp`
+
+- **ADK Web UI**:  
+  `https://careconnect-adk-ui-914880672983.us-central1.run.app`
+
+- **A2A Service**:  
+  `https://careconnect-a2a-914880672983.us-central1.run.app`  
+  Agent card: `https://careconnect-a2a-914880672983.us-central1.run.app/.well-known/agent.json`
 
 ### How anyone can access and use the agent
 
-1. **Human UI usage**: open ADK UI URL in browser and chat with the CareConnect agent.
-2. **MCP client usage**: configure an MCP-compatible client to use the MCP endpoint.
-3. **A2A integration**: read the agent card JSON and connect from an A2A-compatible consumer.
+1. **Mobile app**: Use the Flutter app with cloud backend URL
+2. **Human UI usage**: Open ADK UI URL in browser and chat with the CareConnect agent
+3. **MCP client usage**: Configure an MCP-compatible client to use the MCP endpoint
+4. **A2A integration**: Read the agent card JSON and connect from an A2A-compatible consumer
+
+### Cloud Run deployment details
+
+- **Backend**: 2GB memory, 2 vCPU, 1-hour timeout, session affinity enabled, gen2 execution environment
+- **Database**: AlloyDB PostgreSQL with 5 tables for structured healthcare data
+- **Authentication**: Firebase token verification (can be bypassed with `SKIP_TOKEN_VERIFY=true` for testing)
 
 For full deploy/redeploy commands, see:  
 `deploy-to-cloud-run/README.md`
@@ -209,10 +269,27 @@ For full deploy/redeploy commands, see:
 
 ## Repository structure
 
-- `careconnect_app/` → Flutter mobile app
-- `CareConnect-Backend/` → FastAPI + WebSocket + ADK runtime backend
-- `deploy-to-cloud-run/` → Cloud Run deployment assets for MCP/UI/A2A
-- `docs/` → architecture, strategy, and reference documentation
+- `careconnect_app/` → Flutter mobile app with Firebase auth, WebSocket chat, prescription scanner
+- `CareConnect-Backend/` → FastAPI + WebSocket + multi-agent orchestration + AlloyDB integration
+- `deploy-to-cloud-run/` → Cloud Run deployment assets for MCP/UI/A2A services
+- `.github/workflows/` → GitHub Actions for secret scanning
+- `.githooks/` → Pre-commit hooks for local secret scanning
+
+---
+
+## Hackathon compliance
+
+This project meets all Google Gen AI hackathon requirements:
+
+1. ✅ Multi-agent AI system for healthcare task/schedule/information management
+2. ✅ Primary orchestrator (careconnect_orchestrator) coordinating 4 sub-agents
+3. ✅ AlloyDB database with 5 tables for structured data storage/retrieval
+4. ✅ MCP server with 7+ tools integrated
+5. ✅ Multi-step workflows (new_prescription, doctor_meeting_notes, medication_schedule_check)
+6. ✅ API deployment on Cloud Run with REST and WebSocket endpoints
+7. ✅ Real-world healthcare workflow coordination between agents, tools, and database
+
+**Cloud Run Deployment**: https://console.cloud.google.com/run/detail/us-central1/careconnect-backend?project=careconnectgenai
 
 ---
 
